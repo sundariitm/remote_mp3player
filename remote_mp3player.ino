@@ -18,187 +18,147 @@
 #include "config.h"
 
 // ---- DFPlayer Mini pins (SoftwareSerial) ----
-// Choose suitable pins for RX/TX (ESP8266 supports limited SoftwareSerial speeds)
 #include <SoftwareSerial.h>
-static const uint8_t DFPLAYER_RX_PIN = 4; // D2 pin Wroom2 ESP receives from DFPlayer TX
-static const uint8_t DFPLAYER_TX_PIN = 5; // D1 pin Wroom2 ESP sends to DFPlayer RX
+static const uint8_t DFPLAYER_RX_PIN = 4;   // D2 pin, ESP receives from DFPlayer TX
+static const uint8_t DFPLAYER_TX_PIN = 5;   // D1 pin, ESP sends to DFPlayer RX
 
-const int arrowHitpin = 0; // D3 pin in Wroom2 Pulled high in Flash button
-//const int builtinledPin = 16;
-const int restartpin = 13; // D7 pin in D1 mini v2
+const int arrowHitpin = 0;
+const int restartpin = 13;
 
 // ---- NTP configuration ----
 const char* NTP_SERVER = "in.pool.ntp.org";
-const long GMT_OFFSET_SEC = 19800; // e.g. IST = 5.5h * 3600 = 19800
-const int DAYLIGHT_OFFSET = 0;     // adjust if needed
+const long GMT_OFFSET_SEC = 19800;
+const int DAYLIGHT_OFFSET = 0;
 
 // ---- Default MP3 settings ----
-uint16_t g_currentTrack = 1; // Will hold the currently requested track
-uint8_t g_currentVol   = 20; // 0-30 for DFPlayer
+uint16_t g_currentTrack = 1;
+uint8_t  g_currentVol   = 20;
 
-// ---- Compile-time schedule ----
-// Day of week: 0 = Sunday, 1 = Monday, ... 6 = Saturday
-// Each schedule now has an array of tracks (a playlist) and a length.
-typedef struct {
-  uint8_t dayOfWeek;    // 0-6
-  uint8_t hour;         // 0-23
-  uint8_t minute;       // 0-59
-  uint8_t numTracks;    // how many valid entries in tracks[]
-  uint16_t tracks[20];   // playlist for this time slot (adjust size as needed)
-} PlaySchedule;
+// ---- Robust playback configuration ----
+const uint8_t MP3_PLAY_RETRY_LIMIT = 2;
+const uint16_t MP3_PLAY_CMD_DELAY_MS = 200;
+const uint16_t MP3_RECOVERY_DELAY_MS = 500;
 
-// Example schedules: playlists at specific times
-PlaySchedule schedules[] = {
-  // Example: Saturday 14:54 -> play 6 tracks in sequence
-  {0, 5, 45, 6, {1, 11, 3, 7,6,5}},
-  {0, 17, 45, 4, {1, 4, 2,10 }},
+bool g_trackStartPending = false;
+uint32_t g_trackStartMillis = 0;
+uint16_t g_pendingTrack = 0;
+uint8_t g_currentTrackRetryCount = 0;
+bool g_skipToNextRequested = false;
+bool g_retryRequested = false;
+bool g_sourceRemovedDuringTrack = false;
 
-  {1, 5, 45, 5, {1, 11, 3, 7, 6 }},
-  {1, 17, 45, 4, {1, 4,2,10}},
-
-  {2, 5, 45, 8, {1, 11, 3, 7, 6, 5,12,13}},
-  {2, 17, 45, 7, {1, 4,2,10,8,12,13 }},
-
-  {3, 5, 45, 6, {1, 11, 3, 7, 6, 5}},
-  {3, 17, 45, 5, {1, 4,2,10,8 }},
-
-  {4, 5, 45, 6, {1, 11, 3, 7, 6, 5}},
-  {4, 17, 45,  5, {1, 4,2,10,8 }},
-
-  {5, 5, 45, 8, {1, 11, 3, 7, 6, 5, 12, 13}},
-  {5, 17, 45,  7, {1, 4,2,10,8,12,13 }},
-
-  {6, 5, 45, 6, {1, 11, 3, 7, 6, 5}},
-  {6, 17, 45,  5, {1, 4,2,10,8 }}
-
+struct PlaySchedule {
+  uint8_t dayOfWeek;
+  uint8_t hour;
+  uint8_t minute;
+  uint8_t numTracks;
+  uint16_t tracks[20];
 };
 
+PlaySchedule schedules[] = {
+  {0, 5, 45, 6, {1, 11, 3, 7, 6, 5}},
+  {0, 17, 45, 4, {1, 4, 2, 10}},
+  {1, 5, 45, 5, {1, 11, 3, 7, 6}},
+  {1, 17, 45, 4, {1, 4, 2, 10}},
+  {2, 5, 45, 8, {1, 11, 3, 7, 6, 5, 12, 13}},
+  {2, 17, 45, 7, {1, 4, 2, 10, 8, 12, 13}},
+  {3, 5, 45, 6, {1, 11, 3, 7, 6, 5}},
+  {3, 17, 45, 5, {1, 4, 2, 10, 8}},
+  {4, 5, 45, 6, {1, 11, 3, 7, 6, 5}},
+  {4, 17, 45, 5, {1, 4, 2, 10, 8}},
+  {5, 5, 45, 8, {1, 11, 3, 7, 6, 5, 12, 13}},
+  {5, 17, 45, 7, {1, 4, 2, 10, 8, 12, 13}},
+  {6, 5, 45, 6, {1, 11, 3, 7, 6, 5}},
+  {6, 17, 45, 5, {1, 4, 2, 10, 8}}
+};
 const size_t NUM_SCHEDULES = sizeof(schedules) / sizeof(schedules[0]);
 
-// To avoid re-triggering within the same minute
-int lastScheduledDay  = -1;
+int lastScheduledDay = -1;
 int lastScheduledHour = -1;
-int lastScheduledMin  = -1;
-
-/****************************************************
- * INCLUDE LIBRARIES
- ****************************************************/
+int lastScheduledMin = -1;
 
 #include <ESP8266WiFi.h>
 #include <WiFiClientSecure.h>
-#include <UniversalTelegramBot.h> // Universal Arduino Telegram Bot Library
-#include <time.h>                 // NTP time functions
-
-// DFMiniMp3 library by Makuna
+#include <UniversalTelegramBot.h>
+#include <ArduinoJson.h>
+#include <time.h>
 #include <DFMiniMp3.h>
 
-// MP3 player state
-extern bool g_isPlaying;
+bool g_isPlaying = false;
+int g_activeScheduleIndex = -1;
+int g_playlistPos = -1;
+bool g_playlistActive = false;
 
-// Playlist state for scheduled playback
-extern int  g_activeScheduleIndex;
-extern int  g_playlistPos;
-extern bool g_playlistActive;
-/****************************************************
- * DFMINI CALLBACKS
- * Implement callbacks used by DFMiniMp3 template
- ****************************************************/
+class Mp3Notify;
+typedef DFMiniMp3<SoftwareSerial, Mp3Notify> DfMp3;
+
+void clearPlaylistState();
+bool playTrackWithGuard(uint16_t track);
+void requestRetryCurrentTrack();
+void requestSkipToNextTrack();
+void playNextTrackInPlaylist();
+void retryOrSkipCurrentTrack();
+void processDeferredPlaybackRecovery();
 
 class Mp3Notify {
 public:
-  // Called on error
-  static void OnError(DFMiniMp3<SoftwareSerial, Mp3Notify>& mp3,
-                      uint16_t errorCode) {
+  static void OnError(DfMp3& mp3Ref, uint16_t errorCode) {
     DBG_PRINT("DFMini Error: ");
     DBG_PRINTLN(errorCode);
+    if (g_isPlaying) {
+      requestRetryCurrentTrack();
+    }
   }
 
-  // Called when a track finishes playing
-  static void OnPlayFinished(DFMiniMp3<SoftwareSerial, Mp3Notify>& mp3,
-                             DfMp3_PlaySources source,
-                             uint16_t track) {
+  static void OnPlayFinished(DfMp3& mp3Ref, DfMp3_PlaySources source, uint16_t track) {
     DBG_PRINT("Track finished: ");
     DBG_PRINT(track);
     DBG_PRINT(" from source ");
     DBG_PRINTLN((int)source);
 
-    // If we are in scheduled playlist mode, advance to next track
-    if (g_playlistActive && g_activeScheduleIndex >= 0) {
-      PlaySchedule &ps = schedules[g_activeScheduleIndex];
+    g_currentTrackRetryCount = 0;
+    g_trackStartPending = false;
+    g_sourceRemovedDuringTrack = false;
 
-      g_playlistPos++;
-      if (g_playlistPos < ps.numTracks) {
-        uint16_t nextTrack = ps.tracks[g_playlistPos];
-        DBG_PRINT("Playlist next track: ");
-        DBG_PRINTLN(nextTrack);
-        g_currentTrack = nextTrack;
-        mp3.playMp3FolderTrack(g_currentTrack);
-        g_isPlaying = true;
-      } else {
-        // Playlist completed
-        DBG_PRINTLN("Playlist finished");
-        g_playlistActive      = false;
-        g_activeScheduleIndex = -1;
-        g_playlistPos         = -1;
-        g_isPlaying           = false;
-      }
+    if (g_playlistActive && g_activeScheduleIndex >= 0) {
+      playNextTrackInPlaylist();
     } else {
-      // Non-playlist track finished (manual /track etc.)
       g_isPlaying = false;
     }
   }
 
-  static void OnPlaySourceOnline(DFMiniMp3<SoftwareSerial, Mp3Notify>& mp3,
-                                 DfMp3_PlaySources source) {
+  static void OnPlaySourceOnline(DfMp3& mp3Ref, DfMp3_PlaySources source) {
     DBG_PRINT("Play source online: ");
     DBG_PRINTLN((int)source);
   }
 
-  static void OnPlaySourceInserted(DFMiniMp3<SoftwareSerial, Mp3Notify>& mp3,
-                                   DfMp3_PlaySources source) {
+  static void OnPlaySourceInserted(DfMp3& mp3Ref, DfMp3_PlaySources source) {
     DBG_PRINT("Play source inserted: ");
     DBG_PRINTLN((int)source);
+    if (g_sourceRemovedDuringTrack && g_isPlaying) {
+      requestRetryCurrentTrack();
+    }
   }
 
-  static void OnPlaySourceRemoved(DFMiniMp3<SoftwareSerial, Mp3Notify>& mp3,
-                                  DfMp3_PlaySources source) {
+  static void OnPlaySourceRemoved(DfMp3& mp3Ref, DfMp3_PlaySources source) {
     DBG_PRINT("Play source removed: ");
     DBG_PRINTLN((int)source);
+    if (g_isPlaying) {
+      g_sourceRemovedDuringTrack = true;
+    }
   }
 };
 
-/****************************************************
- * GLOBAL OBJECTS
- ****************************************************/
-
-// Software serial for DFPlayer Mini
-SoftwareSerial dfSerial(DFPLAYER_RX_PIN, DFPLAYER_TX_PIN); // RX, TX
-
-// DFMiniMp3 instance with SoftwareSerial backend
-DFMiniMp3<SoftwareSerial, Mp3Notify> mp3(dfSerial);
-
-// Telegram bot
+SoftwareSerial dfSerial(DFPLAYER_RX_PIN, DFPLAYER_TX_PIN);
+DfMp3 mp3(dfSerial);
 WiFiClientSecure secureClient;
 UniversalTelegramBot bot(BOT_TOKEN, secureClient);
 
-// Telegram polling control
 unsigned long lastBotCheck = 0;
 const unsigned long BOT_CHECK_INTERVAL_MS = 1500;
+unsigned long lastScheduleCheckMs = 0;
 
-// MP3 player state
-bool g_isPlaying = false;
-
-// Playlist state for scheduled playback
-int  g_activeScheduleIndex = -1; // which schedule is currently playing, -1 = none
-int  g_playlistPos         = -1; // index within tracks[] of that schedule
-bool g_playlistActive      = false; // true while we are auto-playing a schedule
-
-/****************************************************
- * HELPER FUNCTIONS
- ****************************************************/
 const size_t WIFI_NETWORK_COUNT = sizeof(WIFI_SSIDS) / sizeof(WIFI_SSIDS[0]);
-
-// Configurable timeout per SSID attempt
 const uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
 
 bool connectWiFi(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
@@ -211,16 +171,13 @@ bool connectWiFi(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
 
     WiFi.disconnect();
     delay(200);
-
     WiFi.begin(WIFI_SSIDS[i], WIFI_PASSWORDS[i]);
 
     uint32_t startMs = millis();
-
     while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < timeoutMs) {
       delay(500);
       DBG_PRINT(".");
     }
-
     DBG_PRINTLN("");
 
     if (WiFi.status() == WL_CONNECTED) {
@@ -239,29 +196,19 @@ bool connectWiFi(uint32_t timeoutMs = WIFI_CONNECT_TIMEOUT_MS) {
   return false;
 }
 
-#include <TZ.h> // if you use it; otherwise safe to remove if not needed
-
-// In your config section
-const long gmtOffset_sec      = 19800; // IST: 5.5 * 3600
-const int  daylightOffset_sec = 0;     // 0 or 3600
-
 void initTime() {
   DBG_PRINTLN("Configuring NTP...");
-
-  configTime(gmtOffset_sec, daylightOffset_sec,
+  configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET,
              "pool.ntp.org", "time.nist.gov");
 
-  // Wait up to 45 seconds for sync with more verbose logging
   DBG_PRINT("NTP sync in progress");
-  time_t now   = time(nullptr);
-  int    retries = 0;
-  while (now < 1609459200L && retries < 90) { // 1609459200 = 2021-01-01 epoch
+  time_t now = time(nullptr);
+  int retries = 0;
+  while (now < 1609459200L && retries < 90) {
     delay(500);
     DBG_PRINT(".");
     now = time(nullptr);
     retries++;
-
-    // Print actual timestamp every 10 retries to diagnose
     if (retries % 10 == 0) {
       DBG_PRINT(" [now=");
       DBG_PRINT(now);
@@ -273,7 +220,7 @@ void initTime() {
   if (now < 1609459200L) {
     DBG_PRINTLN("NTP sync FAILED - check your network/firewall");
     DBG_PRINT("Current timestamp: ");
-    DBG_PRINTLN(now); // Should be ~0 or very small
+    DBG_PRINTLN((unsigned long)now);
   } else {
     DBG_PRINTLN("NTP sync SUCCESS");
     struct tm timeinfo;
@@ -285,69 +232,148 @@ void initTime() {
   }
 }
 
-// Return current local time as tm struct
 bool getLocalTimeStruct(struct tm* timeInfo) {
   time_t now = time(nullptr);
-  if (now < 8 * 3600 * 2) {
-    // time not set
+  if (now < 1609459200L) {
     return false;
   }
   localtime_r(&now, timeInfo);
   return true;
 }
 
-// Check play schedule once a minute
+void clearPlaylistState() {
+  g_playlistActive = false;
+  g_activeScheduleIndex = -1;
+  g_playlistPos = -1;
+}
+
+void markTrackStart(uint16_t track) {
+  g_pendingTrack = track;
+  g_trackStartPending = true;
+  g_trackStartMillis = millis();
+  g_sourceRemovedDuringTrack = false;
+}
+
+bool playTrackWithGuard(uint16_t track) {
+  DBG_PRINT("Attempting to play track: ");
+  DBG_PRINTLN(track);
+  g_currentTrack = track;
+  mp3.playMp3FolderTrack(track);
+  delay(MP3_PLAY_CMD_DELAY_MS);
+  g_isPlaying = true;
+  markTrackStart(track);
+  return true;
+}
+
+void requestRetryCurrentTrack() {
+  g_retryRequested = true;
+}
+
+void requestSkipToNextTrack() {
+  g_skipToNextRequested = true;
+}
+
+void playNextTrackInPlaylist() {
+  if (!(g_playlistActive && g_activeScheduleIndex >= 0)) {
+    DBG_PRINTLN("No active playlist; stopping playback state");
+    g_isPlaying = false;
+    return;
+  }
+
+  PlaySchedule &ps = schedules[g_activeScheduleIndex];
+  g_playlistPos++;
+
+  if (g_playlistPos < ps.numTracks) {
+    uint16_t nextTrack = ps.tracks[g_playlistPos];
+    g_currentTrackRetryCount = 0;
+    DBG_PRINT("Skipping to next playlist track: ");
+    DBG_PRINTLN(nextTrack);
+    playTrackWithGuard(nextTrack);
+  } else {
+    DBG_PRINTLN("Playlist finished");
+    clearPlaylistState();
+    g_isPlaying = false;
+  }
+}
+
+void retryOrSkipCurrentTrack() {
+  if (g_currentTrackRetryCount < MP3_PLAY_RETRY_LIMIT) {
+    g_currentTrackRetryCount++;
+    DBG_PRINT("Retrying track ");
+    DBG_PRINT(g_currentTrack);
+    DBG_PRINT(" attempt ");
+    DBG_PRINTLN(g_currentTrackRetryCount);
+
+    delay(MP3_RECOVERY_DELAY_MS);
+    playTrackWithGuard(g_currentTrack);
+  } else {
+    DBG_PRINT("Retry limit reached for track ");
+    DBG_PRINTLN(g_currentTrack);
+
+    if (g_playlistActive) {
+      playNextTrackInPlaylist();
+    } else {
+      g_isPlaying = false;
+      DBG_PRINTLN("Manual track failed; no playlist to continue");
+    }
+  }
+}
+
+void processDeferredPlaybackRecovery() {
+  if (g_retryRequested) {
+    g_retryRequested = false;
+    retryOrSkipCurrentTrack();
+  }
+
+  if (g_skipToNextRequested) {
+    g_skipToNextRequested = false;
+    playNextTrackInPlaylist();
+  }
+}
+
 void checkSchedule() {
   struct tm timeInfo;
   if (!getLocalTimeStruct(&timeInfo)) {
-    return; // time not ready
+    return;
   }
 
-  int currentDay  = timeInfo.tm_wday; // 0-6, Sunday=0
+  int currentDay = timeInfo.tm_wday;
   int currentHour = timeInfo.tm_hour;
-  int currentMin  = timeInfo.tm_min;
+  int currentMin = timeInfo.tm_min;
 
-  // Avoid re-triggering in the same minute
-  if (currentDay  == lastScheduledDay &&
+  if (currentDay == lastScheduledDay &&
       currentHour == lastScheduledHour &&
-      currentMin  == lastScheduledMin) {
+      currentMin == lastScheduledMin) {
     return;
   }
 
   for (size_t i = 0; i < NUM_SCHEDULES; i++) {
     PlaySchedule& s = schedules[i];
-    if (s.dayOfWeek == currentDay &&
-        s.hour      == currentHour &&
-        s.minute    == currentMin) {
-
+    if (s.dayOfWeek == currentDay && s.hour == currentHour && s.minute == currentMin) {
       DBG_PRINT("Schedule match -> Playlist tracks: ");
       DBG_PRINTLN(s.numTracks);
 
       if (s.numTracks > 0) {
         g_activeScheduleIndex = (int)i;
-        g_playlistPos         = 0;
-        g_playlistActive      = true;
-
-        g_currentTrack = s.tracks[g_playlistPos];
-        mp3.playMp3FolderTrack(g_currentTrack); // depends on card file naming
-        g_isPlaying = true;
+        g_playlistPos = 0;
+        g_playlistActive = true;
+        g_currentTrackRetryCount = 0;
+        playTrackWithGuard(s.tracks[g_playlistPos]);
       }
 
-      lastScheduledDay  = currentDay;
+      lastScheduledDay = currentDay;
       lastScheduledHour = currentHour;
-      lastScheduledMin  = currentMin;
+      lastScheduledMin = currentMin;
       break;
     }
   }
 }
 
-// Simple helper to send messages only to authorized chat
 bool isAuthorizedChat(const String& chat_id) {
   DBG_PRINTLN(chat_id);
   return (chat_id == CHAT_ID);
 }
 
-// Parse track number from a string like "/track 5"
 int parseIntAfterSpace(const String& text) {
   int idx = text.indexOf(' ');
   if (idx < 0) return -1;
@@ -357,18 +383,14 @@ int parseIntAfterSpace(const String& text) {
   return numStr.toInt();
 }
 
-/****************************************************
- * TELEGRAM COMMAND HANDLER
- ****************************************************/
-
 void handleTelegramCommands(int numNewMessages) {
   DBG_PRINT("New Telegram messages: ");
   DBG_PRINTLN(numNewMessages);
 
   for (int i = 0; i < numNewMessages; i++) {
     String chat_id = String(bot.messages[i].chat_id);
-    String text    = bot.messages[i].text;
-    String from    = bot.messages[i].from_name;
+    String text = bot.messages[i].text;
+    String from = bot.messages[i].from_name;
 
     DBG_PRINT("Message from ");
     DBG_PRINT(from);
@@ -383,12 +405,12 @@ void handleTelegramCommands(int numNewMessages) {
     if (text == "/start") {
       String welcome = "Welcome, " + from + ".\n";
       welcome += "Commands:\n";
-      welcome += "/track n  - Play track n\n";
-      welcome += "/vol n    - Set volume (0-30)\n";
-      welcome += "/status   - Query player status\n";
-      welcome += "/stop     - Stop playing\n";
-      welcome += "/pause    - Pause playing\n";
-      welcome += "/resume   - Resume playing\n";
+      welcome += "/track n - Play track n\n";
+      welcome += "/vol n - Set volume (0-30)\n";
+      welcome += "/status - Query player status\n";
+      welcome += "/stop - Stop playing\n";
+      welcome += "/pause - Pause playing\n";
+      welcome += "/resume - Resume playing\n";
       bot.sendMessage(chat_id, welcome, "");
     }
     else if (text.startsWith("/track")) {
@@ -397,13 +419,11 @@ void handleTelegramCommands(int numNewMessages) {
         bot.sendMessage(chat_id, "Usage: /track n", "");
         continue;
       }
-      g_playlistActive      = false; // stop any scheduled playlist
-      g_activeScheduleIndex = -1;
-      g_playlistPos         = -1;
 
-      g_currentTrack = (uint16_t)t;
-      mp3.playMp3FolderTrack(g_currentTrack);
-      g_isPlaying = true;
+      clearPlaylistState();
+      g_currentTrackRetryCount = 0;
+      playTrackWithGuard((uint16_t)t);
+
       String msg = "Playing track ";
       msg += g_currentTrack;
       bot.sendMessage(chat_id, msg, "");
@@ -423,12 +443,16 @@ void handleTelegramCommands(int numNewMessages) {
     else if (text == "/status") {
       struct tm timeInfo;
       String msg;
-      msg.reserve(120);
-      msg  = "MP3 status:\n";
+      msg.reserve(160);
+      msg = "MP3 status:\n";
       msg += "Playing: ";
       msg += (g_isPlaying ? "YES" : "NO");
       msg += "\nTrack: ";
       msg += g_currentTrack;
+      msg += "\nRetries used: ";
+      msg += g_currentTrackRetryCount;
+      msg += "\nPlaylist active: ";
+      msg += (g_playlistActive ? "YES" : "NO");
 
       if (getLocalTimeStruct(&timeInfo)) {
         char buf[32];
@@ -440,10 +464,9 @@ void handleTelegramCommands(int numNewMessages) {
     }
     else if (text == "/stop") {
       mp3.stop();
-      g_isPlaying        = false;
-      g_playlistActive   = false;
-      g_activeScheduleIndex = -1;
-      g_playlistPos      = -1;
+      g_isPlaying = false;
+      clearPlaylistState();
+      g_currentTrackRetryCount = 0;
       bot.sendMessage(chat_id, "Playback stopped", "");
     }
     else if (text == "/pause") {
@@ -457,49 +480,30 @@ void handleTelegramCommands(int numNewMessages) {
       bot.sendMessage(chat_id, "Playback resumed", "");
     }
     else {
-      bot.sendMessage(chat_id,
-                      "Unknown command. Type /start for help.",
-                      "");
+      bot.sendMessage(chat_id, "Unknown command. Type /start for help.", "");
     }
   }
 }
 
-/****************************************************
- * ARDUINO SETUP
- ****************************************************/
-
 void setup() {
   Serial.begin(115200);
-  DBG_PRINTLN("\nBooting...");
+  DBG_PRINTLN("Booting...");
 
-  // DFPlayer serial
-  dfSerial.begin(9600); // DFPlayer default baud
-  mp3.begin();          // Initialize DFPlayer
+  dfSerial.begin(9600);
+  mp3.begin();
+  mp3.setComRetries(5);
   delay(1000);
-  // Set initial volume
   mp3.setVolume(g_currentVol);
 
-  // WiFi
-  while ( connectWiFi(WIFI_CONNECT_TIMEOUT_MS) == false );
+  while (connectWiFi(WIFI_CONNECT_TIMEOUT_MS) == false) {
+  }
 
-  // NTP time
   initTime();
-
-  // Telegram TLS root cert: ESP8266 core usually provides TELEGRAM_CERTIFICATE_ROOT macro
   secureClient.setInsecure();
-  // For production, you should set real root certs.
-
   DBG_PRINTLN("Setup complete");
 }
 
-/****************************************************
- * ARDUINO LOOP
- ****************************************************/
-
-unsigned long lastScheduleCheckMs = 0;
-
 void loop() {
-  // Periodically poll Telegram
   if (millis() - lastBotCheck > BOT_CHECK_INTERVAL_MS) {
     int numNewMessages = bot.getUpdates(bot.last_message_received + 1);
     while (numNewMessages) {
@@ -509,12 +513,11 @@ void loop() {
     lastBotCheck = millis();
   }
 
-  // Periodically check schedule (every ~5 seconds; internal logic ensures minute-level trigger)
   if (millis() - lastScheduleCheckMs > 5000) {
     checkSchedule();
     lastScheduleCheckMs = millis();
   }
 
-  // Let DFMiniMp3 process notifications (if needed)
-  mp3.loop(); // non-blocking; required for some features
+  mp3.loop();
+  processDeferredPlaybackRecovery();
 }
