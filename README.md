@@ -1,208 +1,94 @@
-# remote_mp3player
-# Remote MP3 Player with Scheduled Playlist (ESP8266 + DFPlayer Mini)
-[README.md](https://github.com/user-attachments/files/26330242/README.md)
-***
+# Remote MP3 Player with Scheduled Playlists
 
-```markdown
-# Remote MP3 Player with Scheduled Playlist (ESP8266 + DFPlayer Mini)
+A Wi-Fi-enabled MP3 player built around an **ESP8266 (LOLIN/WEMOS D1 Mini)** and a **DFPlayer Mini**. It plays playlists at configured days and times, and can also be controlled remotely through a Telegram bot.
 
-A WiFi-enabled MP3 player built on the ESP8266 (LOLIN/WEMOS D1 Mini) that supports:
-- **Scheduled playlists** triggered by day of week and time (via NTP)
-- **Remote control** via a Telegram bot (play, pause, stop, volume, track)
-- **Sequential playlist playback** per schedule entry using the DFPlayer Mini module
-
----
-
-## Hardware
-
-| Component | Details |
-|---|---|
-| Microcontroller | LOLIN (WEMOS) D1 Mini / ESP8266 (Wroom2) |
-| MP3 Module | DFPlayer Mini |
-| Storage | MicroSD card (FAT32, tracks in `/mp3/` folder) |
-| Connection | SoftwareSerial (RX: D2 / GPIO4, TX: D1 / GPIO5) |
-| Input pin | D3 / GPIO0 (pulled high, Flash button) |
-| Restart pin | D7 / GPIO13 |
-
-### Wiring
-
-```
-
-ESP8266 D2 (GPIO4) ──► DFPlayer TX
-ESP8266 D1 (GPIO5) ──► DFPlayer RX
-ESP8266 GND        ──► DFPlayer GND
-ESP8266 3.3V/5V    ──► DFPlayer VCC
-
-```
-
-> Add a 1kΩ resistor in series on the TX line (ESP → DFPlayer RX) to protect the module.
-
----
-
-## Software Dependencies
-
-Install the following libraries via Arduino Library Manager:
-
-| Library | Author | Purpose |
-|---|---|---|
-| `DFPlayer_Mini_Mp3_by_Makuna` | Makuna | DFPlayer Mini driver |
-| `UniversalTelegramBot` | Brian Lough | Telegram bot integration |
-| `ESP8266WiFi` | ESP8266 core | WiFi connectivity |
-| `SoftwareSerial` | ESP8266 core | UART for DFPlayer |
-| `time.h` | ESP8266 core | NTP time functions |
-
-**Arduino IDE Board:** `LOLIN(WEMOS) D1 R2 & mini` — 80 MHz, 4MB Flash
-
----
-
-## Configuration
-
-Create a `config.h` file in the same folder as `remote_mp3player.ino` with the following:
-
-```cpp
-// config.h
-#pragma once
-
-#define WIFI_SSID       "your_wifi_ssid"
-#define WIFI_PASSWORD   "your_wifi_password"
-
-#define BOT_TOKEN       "your_telegram_bot_token"
-#define CHAT_ID         "your_telegram_chat_id"
-```
-
-> `config.h` is **not** committed to the repository. Keep it private.
-
----
+The current sketch includes playback recovery handling: DFPlayer errors can request a retry, and a scheduled playlist can advance if the current track continues to fail after the configured retry limit.
 
 ## Features
 
-### Scheduled Playlist
+- Scheduled playlists based on day of week and local time.
+- NTP time synchronization (default timezone: India Standard Time, UTC+05:30).
+- Multiple Wi-Fi networks, tried in the order listed in `config.h`.
+- Telegram commands for track selection, volume, status, stop, pause and resume.
+- Telegram commands restricted to the configured chat ID.
+- Sequential playback of tracks in each scheduled playlist.
+- DFPlayer error/source-removal event handling and bounded retry attempts.
+- Serial debug output at 115200 baud, enabled by default.
 
-Define one or more schedules in `remote_mp3player.ino`:
+## Hardware
 
-```cpp
-PlaySchedule schedules[] = {
-  // {dayOfWeek, hour, minute, numTracks, {track1, track2, ...}}
-  {1, 7, 30, 3, {1, 2, 3}},   // Monday 07:30 → play tracks 1, 2, 3
-  {5, 8, 0,  2, {10, 11}}     // Friday 08:00 → play tracks 10, 11
-};
+| Component | Connection / details |
+|---|---|
+| Controller | LOLIN/WEMOS D1 Mini / ESP8266 |
+| MP3 module | DFPlayer Mini |
+| Storage | microSD card supported by the DFPlayer Mini |
+| ESP8266 D2 (GPIO4) | SoftwareSerial RX; connect to DFPlayer TX |
+| ESP8266 D1 (GPIO5) | SoftwareSerial TX; connect to DFPlayer RX |
+| GND | Common ground between ESP8266 and DFPlayer |
+| Supply | Connect DFPlayer VCC according to the module and power-supply requirements |
+
+### Wiring
+
+```text
+ESP8266 D2 (GPIO4)  <── DFPlayer TX
+ESP8266 D1 (GPIO5)  ──> DFPlayer RX
+ESP8266 GND         ─── DFPlayer GND
+Power supply        ─── DFPlayer VCC
 ```
 
-- **Day of week:** 0 = Sunday … 6 = Saturday
-- **Tracks:** Up to 8 tracks per schedule slot (adjustable via `tracks[8]`)
-- Tracks play sequentially; the next track starts automatically via the `OnPlayFinished` callback
-- Re-triggering within the same minute is suppressed
+A 1 kΩ series resistor on the ESP8266 TX-to-DFPlayer RX line is commonly used for protection. Ensure the DFPlayer and ESP8266 share a common ground and that the supply can handle the DFPlayer's current demand.
 
+The sketch also declares D3/GPIO0 (`arrowHitpin`) and D7/GPIO13 (`restartpin`), but the current program does not configure or use these pins.
 
-### SD Card File Naming
+## microSD card and audio files
 
-The DFPlayer Mini expects MP3 files in the `/mp3/` folder on the SD card, named as:
+The sketch calls `playMp3FolderTrack(track)`, so place audio files in the DFPlayer's `mp3` folder using four-digit track names:
 
-```
+```text
 /mp3/0001.mp3
 /mp3/0002.mp3
+/mp3/0003.mp3
 ...
 ```
 
-Track numbers in the schedule correspond to these filenames.
+The track number in a schedule or Telegram `/track` command refers to the number in this folder. Prepare and test the card with the DFPlayer Mini before installation.
 
-### Telegram Remote Control
+## Software requirements
 
-Once connected, send commands to your bot:
+Use the Arduino IDE with the ESP8266 board package installed.
 
+**Board selection:** `LOLIN(WEMOS) D1 R2 & mini` (select the appropriate flash settings for your board; the original project documentation used 80 MHz and 4 MB flash).
 
-| Command | Description |
-| :-- | :-- |
-| `/start` | Show available commands |
-| `/track n` | Play track number `n` immediately |
-| `/vol n` | Set volume (0–30) |
-| `/status` | Show current playing status and time |
-| `/stop` | Stop playback |
-| `/pause` | Pause playback |
-| `/resume` | Resume playback |
+Libraries used by the sketch:
 
-> Manual `/track` commands cancel any active scheduled playlist.
+| Library / header | Purpose |
+|---|---|
+| ESP8266 Arduino core (`ESP8266WiFi.h`) | Wi-Fi connectivity and ESP8266 support |
+| `SoftwareSerial.h` | Serial communication with the DFPlayer |
+| `DFMiniMp3.h` (Makuna DFMiniMp3 library) | DFPlayer Mini control and callbacks |
+| `UniversalTelegramBot.h` | Telegram Bot API integration |
+| `ArduinoJson.h` | JSON support used by the Telegram library dependency chain |
+| `WiFiClientSecure.h` | Secure client for Telegram |
+| `time.h` | NTP/system time functions |
 
----
+Install the DFMiniMp3 and UniversalTelegramBot libraries using the Arduino IDE Library Manager. Install ArduinoJson if it is not already installed as a dependency. The ESP8266 Wi-Fi, secure client, SoftwareSerial and time headers are provided by the ESP8266 core.
 
-## NTP Time Sync
+## Configuration: `config.h`
 
-The device syncs time on boot using:
+The sketch includes `config.h` and expects the following symbols:
 
-- `pool.ntp.org`
-- `time.nist.gov`
+- `WIFI_SSIDS`: an array of Wi-Fi network names.
+- `WIFI_PASSWORDS`: a corresponding array of Wi-Fi passwords.
+- `BOT_TOKEN`: Telegram bot token.
+- `CHAT_ID`: the Telegram chat ID allowed to control the player.
 
-Timezone is set to **IST (UTC+5:30)** by default:
-
-```cpp
-const long gmtOffset_sec      = 19800; // 5.5 * 3600
-const int  daylightOffset_sec = 0;
-```
-
-Change `gmtOffset_sec` to match your timezone.
-
----
-
-## Code Structure
-
-```
-remote_mp3player/
-├── remote_mp3player.ino   # Main sketch
-└── config.h               # WiFi & Telegram credentials (not committed)
-```
-
-
-### Key code sections
-
-| Section | Description |
-| :-- | :-- |
-| `PlaySchedule` struct | Holds day, time, and tracks[] playlist per entry |
-| `class Mp3Notify` | DFMiniMp3 callbacks; `OnPlayFinished` advances the playlist |
-| `checkSchedule()` | Runs every 5s; starts the matching playlist at the right time |
-| `handleTelegramCommands()` | Processes all incoming Telegram bot messages |
-| `initTime()` | Configures and waits for NTP time synchronization |
-| `connectWiFi()` | Connects to WiFi using credentials from `config.h` |
-
-
----
-
-## Debug Output
-
-Debug prints are enabled by default over Serial at **115200 baud**. To disable, comment out this line in the sketch:
+Create `config.h` in the same directory as `remote_mp3player.ino`:
 
 ```cpp
-#define DEBUG_ENABLED
-```
+#pragma once
 
-
----
-
-## Known Limitations
-
-- `SoftwareSerial` on ESP8266 is limited in speed; keep baud at 9600 for the DFPlayer
-- The DFPlayer `OnPlayFinished` callback requires `mp3.loop()` to be called in the main `loop()`
-- TLS for Telegram is set to `setInsecure()` for compatibility; for production use, configure a proper root certificate anchor
-
----
-
-## License
-
-MIT License. See `LICENSE` for details.
-
-```
-
-***
-
-Save this as `README.md` in the root of your `remote_mp3player` project folder and push it alongside `remote_mp3player.ino`. Just remember to **not** commit `config.h` — add it to `.gitignore`:
-
-```
-
-
-# .gitignore
-
-config.h
-should have following content
-
+// Wi-Fi networks are tried in array order.
+// Keep WIFI_SSIDS and WIFI_PASSWORDS the same length.
 const char* WIFI_SSIDS[] = {
   "HomeWiFi",
   "OfficeWiFi",
@@ -215,12 +101,121 @@ const char* WIFI_PASSWORDS[] = {
   "hotspot_password"
 };
 
-// ---- Telegram bot configuration ----
-// Get token from BotFather
-const char* BOT_TOKEN = "YOUR STRING";
-// Get chat id from @myidbot or from bot debugging
-const char* CHAT_ID   = "YOUR CHAT ID";
+// Telegram bot configuration.
+// Create a bot with @BotFather and put its token here.
+const char* BOT_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN";
 
-```
+// Chat ID permitted to control this player.
+const char* CHAT_ID = "YOUR_TELEGRAM_CHAT_ID";
 ```
 
+**Keep credentials private.** Do not commit `config.h` or publish your Wi-Fi passwords, Telegram bot token or chat ID. Add the file to `.gitignore`:
+
+```gitignore
+config.h
+```
+
+The number of entries in `WIFI_SSIDS` and `WIFI_PASSWORDS` must match. The program tries each configured network in turn, allowing a device to connect at different known locations.
+
+## Scheduled playlists
+
+Schedules are defined directly in the `schedules[]` array in `remote_mp3player.ino`. Each entry has this format:
+
+```cpp
+{ dayOfWeek, hour, minute, numberOfTracks, { trackNumbers... } }
+```
+
+- `dayOfWeek`: `0` = Sunday, `1` = Monday, ..., `6` = Saturday.
+- `hour`: 0–23.
+- `minute`: 0–59.
+- `numberOfTracks`: number of valid track numbers in the list.
+- Track list: up to **20** entries per schedule, matching the `tracks[20]` array in `PlaySchedule`.
+
+The current sketch contains two schedule slots per day, at **05:45** and **17:45**. The track lists currently configured are:
+
+| Day | 05:45 playlist | 17:45 playlist |
+|---|---|---|
+| Sunday | 1, 11, 3, 7, 6, 5 | 1, 4, 2, 10 |
+| Monday | 1, 11, 3, 7, 6 | 1, 4, 2, 10 |
+| Tuesday | 1, 11, 3, 7, 6, 5, 12, 13 | 1, 4, 2, 10, 8, 12, 13 |
+| Wednesday | 1, 11, 3, 7, 6, 5 | 1, 4, 2, 10, 8 |
+| Thursday | 1, 11, 3, 7, 6, 5 | 1, 4, 2, 10, 8 |
+| Friday | 1, 11, 3, 7, 6, 5, 12, 13 | 1, 4, 2, 10, 8, 12, 13 |
+| Saturday | 1, 11, 3, 7, 6, 5 | 1, 4, 2, 10, 8 |
+
+Edit `schedules[]` to change the days, times or tracks. Ensure `numTracks` matches the number of track numbers supplied and does not exceed 20.
+
+The schedule checker runs approximately every five seconds. A matching schedule is started once for that day/hour/minute; the stored last-triggered time prevents repeated triggering during the same minute. Tracks in an active scheduled playlist are started sequentially when the DFPlayer reports that the previous track has finished.
+
+## Telegram remote control
+
+Start a chat with your Telegram bot and send `/start` to display the command list.
+
+| Command | Action |
+|---|---|
+| `/start` | Display available commands |
+| `/track n` | Play track `n` immediately |
+| `/vol n` | Set volume from 0 to 30 |
+| `/status` | Report playing state, current track, retry count, playlist state and local time (when available) |
+| `/stop` | Stop playback and clear the scheduled-playlist state |
+| `/pause` | Pause playback |
+| `/resume` | Resume playback |
+
+Only messages from the configured `CHAT_ID` are accepted. Other chat IDs receive an `Unauthorized user` response.
+
+A manual `/track n` command clears the active scheduled playlist before starting the requested track. `/stop` also clears the playlist state. `/pause` and `/resume` control playback but do not explicitly clear the playlist state.
+
+## Playback recovery behaviour
+
+The current sketch adds recovery handling around track playback:
+
+- Track starts are sent through `playTrackWithGuard()`, which records the requested track and applies a 200 ms command delay.
+- The DFPlayer error callback requests a retry when the program believes playback is active.
+- DFPlayer source removal during playback is recorded. If the source is subsequently reported inserted while playback is active, a retry is requested.
+- A track can be retried up to **two times** (`MP3_PLAY_RETRY_LIMIT = 2`), with a 500 ms recovery delay (`MP3_RECOVERY_DELAY_MS`).
+- When the retry limit is reached during a scheduled playlist, the program advances to the next playlist track. If a manual track fails after its retries, playback state is set to not playing.
+- The `/status` response includes the retry count and whether a scheduled playlist is active.
+
+These are event-driven recovery actions based on DFPlayer callbacks; they do not guarantee detection of every possible missing, corrupt or unplayable audio file.
+
+## Time synchronization
+
+At startup, the ESP8266 connects to Wi-Fi and configures time using NTP servers (`pool.ntp.org` and `time.nist.gov`). The configured offset is:
+
+```cpp
+const long GMT_OFFSET_SEC = 19800; // UTC+05:30 (IST)
+const int DAYLIGHT_OFFSET = 0;
+```
+
+Change `GMT_OFFSET_SEC` and `DAYLIGHT_OFFSET` in the sketch for another timezone. The program waits for time synchronization during startup and logs a failure if a valid timestamp is not obtained within its retry window. Scheduled playback depends on valid system time.
+
+## Debugging
+
+Serial debug output is enabled by default at **115200 baud**. To disable the debug macros, comment out:
+
+```cpp
+#define DEBUG_ENABLED
+```
+
+Useful startup and runtime messages include Wi-Fi connection attempts, assigned IP address, NTP synchronization result, schedule matches, Telegram messages, DFPlayer callbacks and playback retry activity.
+
+## Important implementation notes
+
+- DFPlayer communication uses `SoftwareSerial` at **9600 baud**.
+- `mp3.loop()` is called continuously from the main `loop()` and is required to process DFMiniMp3 notifications.
+- Telegram HTTPS uses `secureClient.setInsecure()` in this sketch. This disables certificate verification; it is convenient for compatibility/testing but is not the recommended security configuration for a deployed device. Configure certificate validation if stronger TLS security is required.
+- Wi-Fi connection is retried indefinitely during startup until one of the configured networks connects.
+- The current sketch does not implement automatic Wi-Fi reconnection after a later connection drop.
+
+## Source layout
+
+```text
+remote_mp3player/
+├── remote_mp3player.ino   # ESP8266 application
+├── config.h               # Local credentials; do not commit
+└── .gitignore             # Excludes config.h
+```
+
+## License
+
+The earlier project README states that the project is under the MIT License. Retain that statement only if the repository includes the corresponding `LICENSE` file and the project owner intends to distribute it under MIT terms.
